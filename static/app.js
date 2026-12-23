@@ -4,6 +4,7 @@
     queue: [],
     status: null,
     config: null,
+    integrations: [],
     pollTimer: null,
   };
 
@@ -12,10 +13,10 @@
     themeLabel: document.getElementById("theme-label"),
     jobForm: document.getElementById("job-form"),
     urlInput: document.getElementById("url-input"),
-    aspectSelect: document.getElementById("aspect-select"),
     maxClipsInput: document.getElementById("max-clips-input"),
-    clipSecondsInput: document.getElementById("clip-seconds-input"),
-    useClipsaiInput: document.getElementById("use-clipsai-input"),
+    postizFit: document.getElementById("postiz-fit"),
+    postizIntegrations: document.getElementById("postiz-integrations"),
+    postizIntegrationsHint: document.getElementById("postiz-integrations-hint"),
     submitJobBtn: document.getElementById("submit-job-btn"),
     formError: document.getElementById("form-error"),
     jobsList: document.getElementById("jobs-list"),
@@ -69,12 +70,6 @@
     return `${m}:${String(r).padStart(2, "0")}`;
   }
 
-  function formatBytes(bytes) {
-    const b = Number(bytes) || 0;
-    if (b < 1024 * 1024) return `${Math.max(1, Math.round(b / 1024))} KB`;
-    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
   function initTheme() {
     const saved = localStorage.getItem("clipdesk-theme");
     const theme = saved === "dark" ? "dark" : "light";
@@ -118,7 +113,6 @@
     const tools = status.tools || {};
     const map = [
       ["chip-ytdlp", tools.yt_dlp, false],
-      ["chip-clipsai", tools.clipsai, true],
       ["chip-ffmpeg", tools.ffmpeg, false],
       ["chip-postiz", tools.postiz, true],
     ];
@@ -145,13 +139,6 @@
         detail: tools.yt_dlp?.ready ? tools.yt_dlp.path : tools.yt_dlp?.hint,
       },
       {
-        name: "ClipsAI",
-        info: tools.clipsai,
-        state: tools.clipsai?.ready ? "Ready" : "Using ffmpeg fallback",
-        cls: tools.clipsai?.ready ? "is-ready" : "is-fallback",
-        detail: tools.clipsai?.ready ? tools.clipsai.python : tools.clipsai?.hint,
-      },
-      {
         name: "ffmpeg",
         info: tools.ffmpeg,
         state: tools.ffmpeg?.ready ? `Ready (${tools.ffmpeg.version || "installed"})` : "Missing",
@@ -161,7 +148,7 @@
       {
         name: "Postiz",
         info: tools.postiz,
-        state: tools.postiz?.ready ? "Connected" : "Local queue mode",
+        state: tools.postiz?.ready ? "Connected" : "Not connected",
         cls: tools.postiz?.ready ? "is-ready" : "is-fallback",
         detail: tools.postiz?.ready
           ? `Reachable at ${tools.postiz.api_url}`
@@ -192,9 +179,7 @@
     els.cfgKeyHint.textContent = cfg.postiz_api_key_set
       ? `Saved key: ${cfg.postiz_api_key_masked}`
       : "No key saved yet.";
-    if (cfg.default_aspect) els.aspectSelect.value = cfg.default_aspect;
     if (cfg.default_max_clips) els.maxClipsInput.value = cfg.default_max_clips;
-    if (cfg.default_clip_seconds) els.clipSecondsInput.value = cfg.default_clip_seconds;
   }
 
   function renderJobs() {
@@ -203,13 +188,13 @@
       els.jobsList.innerHTML = `
         <div class="empty-state">
           <h3>No links processed yet</h3>
-          <p>Paste a video URL above and click Process link. Clipdesk uses a fast FFmpeg workflow by default, then prepares drafts for Postiz. Enable ClipsAI topic analysis for a slower, more memory-intensive clip selection.</p>
+          <p>Paste a video URL, choose Postiz channels, and process it. Postiz analyzes the source, creates captioned vertical clips, and adds drafts to the selected channels.</p>
         </div>`;
       return;
     }
 
     const active = state.jobs.some((j) =>
-      ["queued", "downloading", "transcribing", "clipping", "rendering"].includes(j.status)
+      ["queued", "downloading", "uploading", "transcribing", "clipping", "rendering"].includes(j.status)
     );
     if (active && !state.pollTimer) {
       state.pollTimer = setInterval(refreshJobs, 2500);
@@ -222,12 +207,7 @@
       .map((job) => {
         const statusCls = job.status === "ready" ? "is-ready" : job.status === "error" ? "is-error" : "";
         const clips = Array.isArray(job.clips) ? job.clips : [];
-        const methodLabel =
-          job.clip_method === "clipsai"
-            ? "ClipsAI"
-            : job.clip_method === "ffmpeg-segmenter"
-            ? "FFmpeg segmenter"
-            : "";
+        const methodLabel = job.clip_method === "postiz" ? "Postiz AI clipping" : "";
 
         const clipsHtml = clips.length
           ? `<div class="clips-grid">
@@ -240,11 +220,10 @@
                   </div>
                   <div class="clip-body">
                     <h4 class="clip-title">${esc(clip.title)}</h4>
-                    <div class="clip-meta">${esc(clip.aspect)} | ${formatDuration(clip.duration)} | ${formatBytes(clip.size_bytes)}</div>
-                    ${clip.transcript ? `<p class="clip-transcript">${esc(clip.transcript)}</p>` : ""}
+                    <div class="clip-meta">${esc(clip.aspect)} | ${formatDuration(clip.duration)}</div>
+                    ${clip.suggested_caption ? `<p class="clip-transcript">${esc(clip.suggested_caption)}</p>` : ""}
                     <div class="clip-actions">
-                      <button type="button" class="btn-primary btn-sm open-queue-btn" data-job="${esc(job.id)}" data-clip="${esc(clip.id)}">Add to Postiz Queue</button>
-                      <a class="btn-secondary btn-sm" href="${esc(clip.video_url)}" download="${esc(clip.id)}.mp4">Download</a>
+                      <a class="btn-secondary btn-sm" href="${esc(job.postiz_url || state.config?.postiz_frontend_url || "http://localhost:4200")}" target="_blank" rel="noopener noreferrer">Review drafts in Postiz</a>
                     </div>
                   </div>
                 </article>`
@@ -261,7 +240,6 @@
               <div class="job-meta">
                 <span>${esc(job.uploader || job.url)}</span>
                 ${job.duration ? `<span>Length: ${formatDuration(job.duration)}</span>` : ""}
-                <span>Ratio: ${esc(job.aspect)}</span>
                 ${methodLabel ? `<span>Clipped with: ${esc(methodLabel)}</span>` : ""}
               </div>
             </div>
@@ -271,7 +249,7 @@
             </div>
           </div>
           ${
-            ["queued", "downloading", "transcribing", "clipping", "rendering"].includes(job.status)
+            ["queued", "downloading", "uploading", "transcribing", "clipping", "rendering"].includes(job.status)
               ? `<div class="progress-track" aria-label="Job progress"><div class="progress-fill" style="width:${Number(job.progress || 5)}%"></div></div>`
               : ""
           }
@@ -291,8 +269,8 @@
     if (!state.queue.length) {
       els.queueList.innerHTML = `
         <div class="empty-state">
-          <h3>Your Postiz queue is empty</h3>
-          <p>Open any finished clip in Jobs &amp; Clips and click Add to Postiz Queue. Drafts save locally even when the Postiz backend is stopped.</p>
+          <h3>No older local drafts</h3>
+          <p>New clips and drafts are created directly in Postiz. This list only contains drafts saved by an earlier Clipdesk version.</p>
         </div>`;
       return;
     }
@@ -353,6 +331,48 @@
   async function refreshConfig() {
     const data = await api("/api/config");
     applyConfig(data);
+    await refreshPostizIntegrations();
+  }
+
+  async function refreshPostizIntegrations() {
+    const select = els.postizIntegrations;
+    const previous = new Set(Array.from(select.selectedOptions, (option) => option.value));
+    select.disabled = true;
+    try {
+      const data = await api("/api/postiz/integrations");
+      state.integrations = Array.isArray(data.integrations) ? data.integrations : [];
+      select.replaceChildren();
+      state.integrations.forEach((integration) => {
+        const option = document.createElement("option");
+        option.value = integration.id;
+        option.textContent = [integration.name, integration.profile, integration.identifier]
+          .filter(Boolean)
+          .join(" · ");
+        option.selected = previous.has(integration.id);
+        select.append(option);
+      });
+      if (!state.integrations.length) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.disabled = true;
+        option.textContent = "No active Postiz channels found";
+        select.append(option);
+        els.postizIntegrationsHint.textContent = "Connect a social channel in Postiz, then refresh the connection here.";
+      } else {
+        els.postizIntegrationsHint.textContent = "Choose one or more channels (Command-click to select multiple). Postiz creates a draft for every clip in each selected channel.";
+      }
+    } catch (err) {
+      select.replaceChildren();
+      const option = document.createElement("option");
+      option.value = "";
+      option.disabled = true;
+      option.textContent = "Connect Postiz to load channels";
+      select.append(option);
+      els.postizIntegrationsHint.textContent = err.message;
+      state.integrations = [];
+    } finally {
+      select.disabled = false;
+    }
   }
 
   async function refreshJobs() {
@@ -393,6 +413,7 @@
 
     els.recheckBtn.addEventListener("click", async () => {
       await refreshStatus();
+      await refreshPostizIntegrations();
       showToast("Tool diagnostics updated.");
     });
 
@@ -418,22 +439,29 @@
         return;
       }
 
+      const integrations = Array.from(els.postizIntegrations.selectedOptions, (option) => option.value).filter(Boolean);
+      if (!integrations.length) {
+        els.formError.textContent = "Select at least one Postiz channel so Postiz can create drafts for your clips.";
+        els.formError.hidden = false;
+        els.postizIntegrations.focus();
+        return;
+      }
+
       els.submitJobBtn.disabled = true;
       try {
         await api("/api/jobs", {
           method: "POST",
           body: JSON.stringify({
             url,
-            aspect: els.aspectSelect.value,
             max_clips: Number(els.maxClipsInput.value || 3),
-            clip_seconds: Number(els.clipSecondsInput.value || 35),
-            use_clipsai: els.useClipsaiInput.checked,
+            fit: els.postizFit.value,
+            integrations,
           }),
         });
         els.urlInput.value = "";
         switchTab("jobs");
         await refreshJobs();
-        showToast("Link queued for processing.");
+        showToast("Postiz clipping started.");
       } catch (err) {
         els.formError.textContent = err.message;
         els.formError.hidden = false;
@@ -559,6 +587,7 @@
         });
         applyConfig(updated);
         await refreshStatus();
+        await refreshPostizIntegrations();
         els.cfgFeedback.textContent = "Settings saved locally.";
         els.cfgFeedback.hidden = false;
       } catch (err) {

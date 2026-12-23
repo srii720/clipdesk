@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Clipdesk: native localhost bridge for yt-dlp, ClipsAI/ffmpeg, and Postiz.
+"""Clipdesk: native localhost bridge for yt-dlp and Postiz AI clipping.
 
 Zero third-party Python dependencies are required to run this server.
-It automatically detects locally installed yt-dlp, ClipsAI, ffmpeg/ffprobe,
-and a local Postiz backend (without Docker).
+It downloads source videos locally, then delegates clip selection, captions,
+rendering, and draft creation to a connected Postiz instance.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 from concurrent.futures import ThreadPoolExecutor
-import html
 import json
 import mimetypes
 import os
@@ -59,14 +59,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "postiz_frontend_url": "http://localhost:4200",
     "postiz_api_key": "",
     "postiz_dir": str(DEFAULT_POSTIZ_DIR),
-    "default_aspect": "9:16",
     "default_max_clips": 3,
-    "default_clip_seconds": 35,
     "default_platforms": ["youtube", "instagram", "x"],
 }
 
 mimetypes.add_type("video/mp4", ".mp4")
-mimetypes.add_type("text/vtt", ".vtt")
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
@@ -94,30 +91,6 @@ def find_binary(name: str) -> str | None:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return shutil.which(name)
-
-
-def find_python_for_clipsai() -> str | None:
-    candidates: list[str] = []
-    venv_py = ROOT_DIR / ".venv" / "bin" / "python"
-    if venv_py.is_file():
-        candidates.append(str(venv_py))
-    sys_py = shutil.which("python3")
-    if sys_py:
-        candidates.append(sys_py)
-    for py in candidates:
-        try:
-            proc = subprocess.run(
-                [py, "-c", "import importlib.util; print('ok' if importlib.util.find_spec('clipsai') else '')"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                env=extended_env(),
-            )
-            if proc.returncode == 0 and "ok" in proc.stdout:
-                return py
-        except (OSError, subprocess.SubprocessError):
-            continue
-    return None
 
 
 def safe_load_json(path: Path, default: Any) -> Any:
@@ -171,7 +144,7 @@ def init_workspace() -> None:
     for job_file in sorted(JOBS_DIR.glob("*/job.json")):
         data = safe_load_json(job_file, None)
         if isinstance(data, dict) and data.get("id"):
-            if data.get("status") in {"queued", "downloading", "transcribing", "clipping", "rendering"}:
+            if data.get("status") in {"queued", "downloading", "uploading", "transcribing", "clipping", "rendering"}:
                 data["status"] = "error"
                 data["error"] = "Server restarted before this job finished."
                 data["updated_at"] = now_iso()
@@ -245,11 +218,9 @@ def get_system_status() -> dict[str, Any]:
     cfg = load_config()
     ytdlp_bin = find_binary("yt-dlp")
     ffmpeg_bin = find_binary("ffmpeg")
-    ffprobe_bin = find_binary("ffprobe")
     uv_bin = find_binary("uv")
     node_bin = find_binary("node")
     pnpm_bin = find_binary("pnpm")
-    clipsai_py = find_python_for_clipsai()
     postiz_dir = Path(cfg.get("postiz_dir") or DEFAULT_POSTIZ_DIR)
     postiz_probe = check_postiz_reachable(str(cfg.get("postiz_url") or ""), str(cfg.get("postiz_api_key") or ""))
 
@@ -280,14 +251,8 @@ def get_system_status() -> dict[str, Any]:
                 "version": ytdlp_ver,
                 "hint": "Run ./setup.sh to install yt-dlp into .venv via uv.",
             },
-            "clipsai": {
-                "ready": bool(clipsai_py),
-                "python": clipsai_py,
-                "fallback": bool(ffmpeg_bin),
-                "hint": "Run ./setup.sh --with-clipsai for topic-based clipping. FFmpeg segmentation works immediately.",
-            },
             "ffmpeg": {
-                "ready": bool(ffmpeg_bin and ffprobe_bin),
+                "ready": bool(ffmpeg_bin),
                 "path": ffmpeg_bin,
                 "version": ffmpeg_ver,
                 "hint": "Install via Homebrew: brew install ffmpeg",
@@ -302,7 +267,7 @@ def get_system_status() -> dict[str, Any]:
                 "node_ready": bool(node_bin),
                 "pnpm_ready": bool(pnpm_bin),
                 "probe": postiz_probe,
-                "hint": "Drafts save locally in Postiz Queue. Start your local Postiz backend and add an API key to publish directly.",
+                "hint": "Connect Postiz to create clips and drafts in its media library.",
             },
         },
         "runtime": {
@@ -322,251 +287,37 @@ def validate_url(raw: str) -> str:
     return url
 
 
-def parse_vtt_segments(vtt_path: Path) -> list[dict[str, Any]]:
-    try:
-        text = vtt_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-
-    time_re = re.compile(
-        r"(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})\.(\d{3})"
-    )
-
-    def to_seconds(h: str | None, m: str, s: str, ms: str) -> float:
-        return int(h or 0) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
-
-    segments: list[dict[str, Any]] = []
-    last_text = ""
-    blocks = re.split(r"\n\s*\n", text)
-    for block in blocks:
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if not lines:
-            continue
-        match = None
-        text_lines: list[str] = []
-        for idx, line in enumerate(lines):
-            m = time_re.search(line)
-            if m:
-                match = m
-                text_lines = lines[idx + 1 :]
-                break
-        if not match or not text_lines:
-            continue
-        start = to_seconds(match.group(1), match.group(2), match.group(3), match.group(4))
-        end = to_seconds(match.group(5), match.group(6), match.group(7), match.group(8))
-        raw_line = " ".join(text_lines)
-        clean = re.sub(r"<[^>]+>", "", raw_line)
-        clean = html.unescape(re.sub(r"\s+", " ", clean)).strip()
-        if not clean or clean == last_text:
-            continue
-        last_text = clean
-        segments.append({"start": round(start, 2), "end": round(end, 2), "text": clean})
-    return segments
-
-
-def snippet_for_window(segments: list[dict[str, Any]], start: float, end: float, max_chars: int = 280) -> str:
-    if not segments:
-        return ""
-    picked = [s["text"] for s in segments if s["end"] >= start and s["start"] <= end]
-    joined = re.sub(r"\s+", " ", " ".join(picked)).strip()
-    if len(joined) > max_chars:
-        joined = joined[: max_chars - 3].rsplit(" ", 1)[0] + "..."
-    return joined
-
-
-def ffprobe_duration(ffprobe_bin: str, video_path: Path) -> float:
-    proc = subprocess.run(
-        [
-            ffprobe_bin,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(video_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        env=extended_env(),
-    )
-    if proc.returncode != 0:
-        return 0.0
-    try:
-        return max(0.0, float(proc.stdout.strip()))
-    except ValueError:
-        return 0.0
-
-
-def find_h264_encoder(ffmpeg_bin: str) -> str:
-    """Prefer Apple's hardware encoder when this FFmpeg build provides it."""
-    try:
-        proc = subprocess.run(
-            [ffmpeg_bin, "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env=extended_env(),
-        )
-        if proc.returncode == 0 and "h264_videotoolbox" in proc.stdout:
-            return "h264_videotoolbox"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "libx264"
-
-
-def video_encoder_args(encoder: str) -> list[str]:
-    if encoder == "h264_videotoolbox":
-        return ["-c:v", encoder, "-b:v", "4M"]
-    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-threads", "4"]
-
-
-def run_clipsai_finder(python_bin: str, video_path: Path, max_clips: int, clip_seconds: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    script = r"""
-import json, sys
-from clipsai import ClipFinder, Transcriber
-
-video_path = sys.argv[1]
-max_clips = int(sys.argv[2])
-target_len = float(sys.argv[3])
-
-transcriber = Transcriber()
-transcription = transcriber.transcribe(audio_file_path=video_path)
-clipfinder = ClipFinder()
-clips = clipfinder.find_clips(transcription=transcription)
-
-out_clips = []
-for c in clips:
-    dur = float(c.end_time) - float(c.start_time)
-    if dur < 6:
-        continue
-    out_clips.append({
-        "start": round(float(c.start_time), 2),
-        "end": round(min(float(c.end_time), float(c.start_time) + max(target_len * 1.6, 60.0)), 2),
-        "title": "",
-    })
-    if len(out_clips) >= max_clips:
-        break
-
-segs = []
-for s in getattr(transcription, "sentences", []) or []:
-    segs.append({
-        "start": round(float(s.start_time), 2),
-        "end": round(float(s.end_time), 2),
-        "text": str(s.text).strip(),
-    })
-
-print(json.dumps({"clips": out_clips, "segments": segs}))
-"""
-    proc = subprocess.run(
-        [python_bin, "-c", script, str(video_path), str(max_clips), str(clip_seconds)],
-        capture_output=True,
-        text=True,
-        timeout=900,
-        env=extended_env(),
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "ClipsAI failed")
-    payload = json.loads(proc.stdout.strip().splitlines()[-1])
-    return payload.get("clips", []), payload.get("segments", [])
-
-
-def build_fallback_windows(duration: float, max_clips: int, clip_seconds: int, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if duration <= 0:
-        return []
-    clip_len = min(float(clip_seconds), duration)
-    if duration <= clip_len + 2:
-        return [{"start": 0.0, "end": round(duration, 2)}]
-
-    usable_start = min(8.0, duration * 0.05) if duration > 90 else 0.0
-    usable_end = duration - (min(8.0, duration * 0.05) if duration > 90 else 0.0)
-    span = max(clip_len, usable_end - usable_start)
-    count = max(1, min(max_clips, int(span // max(clip_len * 0.85, 10.0)) or 1))
-    if count == 1:
-        start = usable_start
-        return [{"start": round(start, 2), "end": round(min(duration, start + clip_len), 2)}]
-
-    step = (span - clip_len) / (count - 1)
-    windows: list[dict[str, Any]] = []
-    for idx in range(count):
-        start = usable_start + idx * step
-        if segments:
-            nearest = min(segments, key=lambda s: abs(s["start"] - start))
-            if abs(nearest["start"] - start) <= 4.0 and nearest["start"] + 8.0 < duration:
-                start = max(0.0, float(nearest["start"]))
-        end = min(duration, start + clip_len)
-        windows.append({"start": round(start, 2), "end": round(end, 2)})
-    return windows
-
-
-def format_timestamp(seconds: float) -> str:
-    total = int(max(0, round(seconds)))
-    h, rem = divmod(total, 3600)
-    m, s = divmod(rem, 60)
-    if h:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m}:{s:02d}"
-
-
-def build_default_caption(video_title: str, snippet: str, clip_index: int) -> str:
-    clean_title = (video_title or "New clip").strip()
-    if snippet:
-        lead = snippet[:180].rstrip(".")
-        return f"{lead}.\n\nFrom: {clean_title} (Clip {clip_index})"
-    return f"{clean_title} - Clip {clip_index}"
-
-
 def run_job_pipeline(job_id: str) -> None:
     with STATE_LOCK:
         job = JOBS.get(job_id)
         if not job:
             return
         url = job["url"]
-        aspect = job["aspect"]
         max_clips = int(job["max_clips"])
-        clip_seconds = int(job["clip_seconds"])
-        use_clipsai = bool(job.get("use_clipsai", True))
+        fit = str(job.get("fit") or "crop")
+        integrations = list(job.get("integrations") or [])
 
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
-    clips_dir = job_dir / "clips"
-    clips_dir.mkdir(parents=True, exist_ok=True)
-
     ytdlp_bin = find_binary("yt-dlp")
-    ffmpeg_bin = find_binary("ffmpeg")
-    ffprobe_bin = find_binary("ffprobe")
-    video_encoder = find_h264_encoder(ffmpeg_bin) if ffmpeg_bin else "libx264"
-
     if not ytdlp_bin:
-        append_log(job_id, "yt-dlp is missing. Run ./setup.sh to install it into .venv.", status="error", progress=0)
-        with STATE_LOCK:
-            JOBS[job_id]["error"] = "yt-dlp is not installed yet. Run ./setup.sh in this folder, then try again."
-            save_job(JOBS[job_id])
+        raise_job_error(job_id, "yt-dlp is missing. Run ./setup.sh to install it into .venv.")
         return
-    if not ffmpeg_bin or not ffprobe_bin:
-        append_log(job_id, "ffmpeg/ffprobe is missing. Install via: brew install ffmpeg", status="error", progress=0)
-        with STATE_LOCK:
-            JOBS[job_id]["error"] = "ffmpeg or ffprobe is missing. Install with Homebrew: brew install ffmpeg."
-            save_job(JOBS[job_id])
+
+    cfg = load_config()
+    if not str(cfg.get("postiz_api_key") or "").strip():
+        raise_job_error(job_id, "Connect Postiz in Settings and save an API key before processing.")
         return
 
     try:
-        append_log(job_id, f"Downloading metadata, subtitles, and video from {url}", status="downloading", progress=12)
+        append_log(job_id, "Downloading the source video for Postiz", status="downloading", progress=10)
         output_tpl = str(job_dir / "source.%(ext)s")
         cmd = [
             ytdlp_bin,
             "--no-playlist",
             "--write-info-json",
-            "--write-thumbnail",
-            "--write-sub",
-            "--write-auto-sub",
-            "--sub-lang",
-            "en.*,en",
-            "--sub-format",
-            "vtt",
             "-f",
-            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best[height<=1080]",
             "--merge-output-format",
             "mp4",
             "-o",
@@ -580,182 +331,149 @@ def run_job_pipeline(job_id: str) -> None:
 
         source_video = job_dir / "source.mp4"
         if not source_video.is_file():
-            matches = [p for p in job_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov"}]
+            matches = [p for p in job_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mov"}]
             if not matches:
-                raise RuntimeError("yt-dlp finished without saving a playable video file.")
+                raise RuntimeError("yt-dlp finished without saving an MP4 or MOV video for Postiz.")
             source_video = matches[0]
 
         info_json = job_dir / "source.info.json"
-        meta: dict[str, Any] = {}
-        if info_json.is_file():
-            raw_meta = safe_load_json(info_json, {})
-            if isinstance(raw_meta, dict):
-                meta = {
-                    "title": raw_meta.get("title") or "Untitled video",
-                    "uploader": raw_meta.get("uploader") or raw_meta.get("channel") or "",
-                    "duration": raw_meta.get("duration") or 0,
-                    "webpage_url": raw_meta.get("webpage_url") or url,
-                    "description": (raw_meta.get("description") or "")[:600],
-                }
-        duration = float(meta.get("duration") or 0) or ffprobe_duration(ffprobe_bin, source_video)
-        meta["duration"] = round(duration, 2)
-
-        thumb_files = [p for p in job_dir.glob("source.*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
-        thumb_rel = f"/media/{job_id}/{thumb_files[0].name}" if thumb_files else ""
-
-        vtt_files = sorted(job_dir.glob("source*.vtt"))
-        segments: list[dict[str, Any]] = []
-        if vtt_files:
-            segments = parse_vtt_segments(vtt_files[0])
-            append_log(job_id, f"Loaded {len(segments)} subtitle lines from {vtt_files[0].name}")
+        raw_meta = safe_load_json(info_json, {}) if info_json.is_file() else {}
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        duration = float(meta.get("duration") or 0)
+        if duration > 180 * 60:
+            raise RuntimeError("Postiz clipping supports source videos up to 180 minutes.")
+        if source_video.stat().st_size > 1024 * 1024 * 1024:
+            raise RuntimeError("Postiz accepts source videos up to 1 GB. Choose a shorter or lower-resolution video.")
 
         with STATE_LOCK:
-            JOBS[job_id]["title"] = meta.get("title", "Untitled video")
-            JOBS[job_id]["uploader"] = meta.get("uploader", "")
-            JOBS[job_id]["duration"] = duration
-            JOBS[job_id]["thumbnail_url"] = thumb_rel
-            JOBS[job_id]["source_url"] = f"/media/{job_id}/{source_video.name}"
-            JOBS[job_id]["metadata"] = meta
-            save_job(JOBS[job_id])
+            current = JOBS[job_id]
+            current["title"] = meta.get("title") or "Untitled video"
+            current["uploader"] = meta.get("uploader") or meta.get("channel") or ""
+            current["duration"] = duration
+            current["source_url"] = f"/media/{job_id}/{source_video.name}"
+            current["metadata"] = {
+                "title": current["title"],
+                "uploader": current["uploader"],
+                "duration": duration,
+                "webpage_url": meta.get("webpage_url") or url,
+                "description": (meta.get("description") or "")[:600],
+            }
+            save_job(current)
 
-        append_log(job_id, "Analyzing video for clip boundaries", status="clipping", progress=45)
-        clip_method = "ffmpeg-segmenter"
-        windows: list[dict[str, Any]] = []
-        clipsai_py = find_python_for_clipsai() if use_clipsai else None
+        append_log(job_id, "Uploading the source to the Postiz media library", status="uploading", progress=30)
+        uploaded = postiz_upload_source(cfg, source_video)
+        source_media_url = str(uploaded.get("path") or "")
+        if not source_media_url:
+            raise RuntimeError("Postiz uploaded the source but did not return a media URL.")
 
-        if clipsai_py:
-            try:
-                append_log(job_id, "Running ClipsAI transcriber and clip finder", status="transcribing", progress=52)
-                found_windows, found_segs = run_clipsai_finder(clipsai_py, source_video, max_clips, clip_seconds)
-                if found_segs:
-                    segments = found_segs
-                if found_windows:
-                    windows = found_windows
-                    clip_method = "clipsai"
-                    append_log(job_id, f"ClipsAI selected {len(windows)} clip windows.")
-                else:
-                    append_log(job_id, "ClipsAI returned no clip windows; falling back to FFmpeg segmentation.")
-            except Exception as exc:
-                append_log(job_id, f"ClipsAI unavailable for this run ({exc}); using FFmpeg segmentation.")
+        append_log(job_id, "Starting Postiz AI clipping and draft creation", status="clipping", progress=42)
+        clipping = postiz_api_request(
+            cfg,
+            "POST",
+            "/clipping",
+            {"url": source_media_url, "clips": max_clips, "fit": fit, "integrations": integrations},
+            timeout=40,
+        )
+        clipping_id = str(clipping.get("id") or "") if isinstance(clipping, dict) else ""
+        if not clipping_id:
+            raise RuntimeError("Postiz did not return a clipping ID.")
 
-        if not windows:
-            windows = build_fallback_windows(duration, max_clips, clip_seconds, segments)
-            append_log(job_id, f"Prepared {len(windows)} clip windows with FFmpeg segmenter.")
+        with STATE_LOCK:
+            current = JOBS[job_id]
+            current["postiz_clipping_id"] = clipping_id
+            current["postiz_source_url"] = source_media_url
+            save_job(current)
 
-        if not windows:
-            raise RuntimeError("Could not compute clip segments from this video.")
+        postiz_steps = {
+            "analysing": ("clipping", 50),
+            "transcribing": ("transcribing", 62),
+            "picking": ("clipping", 74),
+            "rendering": ("rendering", 84),
+        }
+        last_status = ""
+        while True:
+            result = postiz_api_request(
+                cfg,
+                "GET",
+                f"/clipping/{urllib.parse.quote(clipping_id, safe='')}",
+                timeout=40,
+            )
+            if not isinstance(result, dict):
+                raise RuntimeError("Postiz returned an invalid clipping status response.")
+            postiz_status = str(result.get("status") or "unknown").lower()
+            local_status, progress = postiz_steps.get(postiz_status, ("clipping", 50))
+            if postiz_status != last_status:
+                append_log(job_id, f"Postiz clipping: {postiz_status}", status=local_status, progress=progress)
+                last_status = postiz_status
+            if postiz_status in {"completed", "failed"}:
+                break
+            threading.Event().wait(30)
 
+        if postiz_status == "failed":
+            raise RuntimeError(str(result.get("error") or "Postiz could not clip this video."))
+
+        postiz_clips = result.get("clips") if isinstance(result.get("clips"), list) else []
         rendered_clips: list[dict[str, Any]] = []
-        total = len(windows)
-        for idx, win in enumerate(windows, start=1):
-            start = float(win["start"])
-            end = float(win["end"])
-            clip_len = max(1.0, end - start)
-            clip_id = f"clip_{idx:02d}"
-            out_mp4 = clips_dir / f"{clip_id}.mp4"
-            out_jpg = clips_dir / f"{clip_id}.jpg"
-            pct = 60 + int((idx - 1) / max(1, total) * 35)
-            append_log(
-                job_id,
-                f"Rendering {clip_id} ({format_timestamp(start)} to {format_timestamp(end)}, {aspect})",
-                status="rendering",
-                progress=pct,
-            )
-
-            vf_filters = []
-            if aspect == "9:16":
-                vf_filters.append("crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'")
-                vf_filters.append("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280")
-            else:
-                vf_filters.append("scale='min(1280,iw)':-2")
-
-            ff_cmd = [
-                ffmpeg_bin,
-                "-y",
-                "-ss",
-                f"{start:.2f}",
-                "-i",
-                str(source_video),
-                "-t",
-                f"{clip_len:.2f}",
-                "-vf",
-                ",".join(vf_filters),
-                *video_encoder_args(video_encoder),
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-movflags",
-                "+faststart",
-                str(out_mp4),
-            ]
-            ff_proc = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=300, env=extended_env())
-            if ff_proc.returncode != 0 and video_encoder == "h264_videotoolbox":
-                append_log(job_id, "Apple hardware encoding failed; retrying this clip with the software encoder.")
-                codec_start = ff_cmd.index("-c:v")
-                codec_end = ff_cmd.index("-c:a")
-                ff_cmd[codec_start:codec_end] = video_encoder_args("libx264")
-                ff_proc = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=300, env=extended_env())
-            if ff_proc.returncode != 0:
-                raise RuntimeError(f"FFmpeg failed on {clip_id}: " + (ff_proc.stderr or "")[-240:])
-
-            subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-ss",
-                    f"{min(1.0, clip_len / 2):.2f}",
-                    "-i",
-                    str(out_mp4),
-                    "-frames:v",
-                    "1",
-                    "-q:v",
-                    "4",
-                    str(out_jpg),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=extended_env(),
-            )
-
-            snippet = snippet_for_window(segments, start, end)
-            clip_title = win.get("title") or f"Clip {idx} ({format_timestamp(start)} to {format_timestamp(end)})"
+        for idx, clip in enumerate(postiz_clips, start=1):
+            if not isinstance(clip, dict) or str(clip.get("status") or "completed") != "completed":
+                continue
+            clip_url = str(clip.get("path") or "")
+            if not clip_url:
+                continue
+            start = float(clip.get("start") or 0)
+            end = float(clip.get("end") or start)
             rendered_clips.append(
                 {
-                    "id": clip_id,
+                    "id": str(clip.get("id") or f"postiz_clip_{idx:02d}"),
                     "index": idx,
-                    "title": clip_title,
+                    "title": str(clip.get("title") or f"Postiz clip {idx}"),
                     "start": start,
                     "end": end,
-                    "duration": round(clip_len, 2),
-                    "aspect": aspect,
-                    "video_url": f"/media/{job_id}/clips/{out_mp4.name}",
-                    "thumbnail_url": f"/media/{job_id}/clips/{out_jpg.name}" if out_jpg.is_file() else thumb_rel,
-                    "file_path": str(out_mp4),
-                    "size_bytes": out_mp4.stat().st_size if out_mp4.is_file() else 0,
-                    "transcript": snippet,
-                    "suggested_caption": build_default_caption(meta.get("title", ""), snippet, idx),
+                    "duration": max(0.0, round(end - start, 2)),
+                    "aspect": "9:16",
+                    "video_url": clip_url,
+                    "thumbnail_url": str(clip.get("thumbnail") or ""),
+                    "file_path": "",
+                    "size_bytes": 0,
+                    "transcript": "",
+                    "suggested_caption": str(clip.get("content") or ""),
+                    "postiz_status": str(clip.get("status") or "completed"),
                 }
             )
 
+        if not rendered_clips:
+            raise RuntimeError("Postiz finished without any completed clips. Check the clipping in Postiz for details.")
+
         with STATE_LOCK:
-            job = JOBS[job_id]
-            job["clip_method"] = clip_method
-            job["clips"] = rendered_clips
-            job["transcript_count"] = len(segments)
-            job["error"] = None
-            save_job(job)
-
-        append_log(job_id, f"Finished: {len(rendered_clips)} clips ready to preview or queue in Postiz.", status="ready", progress=100)
-
+            current = JOBS[job_id]
+            current["clip_method"] = "postiz"
+            current["clips"] = rendered_clips
+            current["postiz_url"] = str(cfg.get("postiz_frontend_url") or "http://localhost:4200")
+            current["error"] = None
+            save_job(current)
+        append_log(
+            job_id,
+            f"Postiz created {len(rendered_clips)} clip(s) and draft posts for the selected channels.",
+            status="ready",
+            progress=100,
+        )
     except Exception as exc:
-        with STATE_LOCK:
-            job = JOBS.get(job_id)
-            if job:
-                job["error"] = str(exc)
-                save_job(job)
-        append_log(job_id, f"Error: {exc}", status="error", progress=0)
+        message = str(exc)
+        if "Clipping is not available" in message:
+            message = (
+                "Postiz clipping is not enabled on this instance. Self-hosted Postiz needs Cloudflare storage, "
+                "RunPod ingest and clipper endpoints, Deepgram and OpenAI keys, and its Temporal worker configured."
+            )
+        raise_job_error(job_id, message)
+
+
+def raise_job_error(job_id: str, message: str) -> None:
+    with STATE_LOCK:
+        job = JOBS.get(job_id)
+        if job:
+            job["error"] = message
+            save_job(job)
+    append_log(job_id, f"Error: {message}", status="error", progress=0)
 
 
 def postiz_upload_and_create(item: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -854,6 +572,96 @@ def postiz_upload_and_create(item: dict[str, Any], cfg: dict[str, Any]) -> dict[
         raise RuntimeError(f"Uploaded video, but Postiz post creation returned HTTP {exc.code}: {detail}") from exc
 
 
+def postiz_api_request(
+    cfg: dict[str, Any], method: str, route: str, payload: dict[str, Any] | None = None, timeout: int = 30
+) -> Any:
+    base_url = str(cfg.get("postiz_url") or "").rstrip("/")
+    api_key = str(cfg.get("postiz_api_key") or "").strip()
+    if not base_url or not api_key:
+        raise RuntimeError("Connect Postiz and save its API key in Settings first.")
+
+    encoded = json.dumps(payload).encode("utf-8") if payload is not None else None
+    prefixes = ("/public/v1", "/api/public/v1")
+    last_error = ""
+    for index, prefix in enumerate(prefixes):
+        req = urllib.request.Request(
+            f"{base_url}{prefix}{route}",
+            data=encoded,
+            headers={
+                "Authorization": api_key,
+                "Accept": "application/json",
+                **({"Content-Type": "application/json"} if encoded is not None else {}),
+            },
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw_error = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed_error = json.loads(raw_error)
+                detail = parsed_error.get("message") or parsed_error.get("msg") or parsed_error
+            except (json.JSONDecodeError, AttributeError):
+                detail = raw_error[:500]
+            last_error = f"Postiz returned HTTP {exc.code}: {detail}"
+            if exc.code == 404 and index == 0:
+                continue
+            raise RuntimeError(last_error) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Could not reach Postiz at {base_url}: {exc}") from exc
+    raise RuntimeError(last_error or f"Postiz API route was not found at {base_url}.")
+
+
+def postiz_upload_source(cfg: dict[str, Any], file_path: Path) -> dict[str, Any]:
+    """Upload a large source video to Postiz without buffering it all in RAM."""
+    base_url = str(cfg.get("postiz_url") or "").rstrip("/")
+    api_key = str(cfg.get("postiz_api_key") or "").strip()
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or not api_key:
+        raise RuntimeError("Set a valid Postiz URL and API key in Settings first.")
+
+    boundary = "----ClipdeskBoundary" + uuid.uuid4().hex
+    prefix = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{file_path.name}"\r\n'
+        "Content-Type: video/mp4\r\n\r\n"
+    ).encode("utf-8")
+    suffix = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    file_size = file_path.stat().st_size
+    endpoint_path = f"{parsed.path.rstrip('/')}/public/v1/upload"
+    connection_type = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    connection = connection_type(parsed.hostname, parsed.port, timeout=300)
+    try:
+        connection.putrequest("POST", endpoint_path)
+        connection.putheader("Authorization", api_key)
+        connection.putheader("Accept", "application/json")
+        connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+        connection.putheader("Content-Length", str(len(prefix) + file_size + len(suffix)))
+        connection.endheaders()
+        connection.send(prefix)
+        with file_path.open("rb") as source:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                connection.send(chunk)
+        connection.send(suffix)
+        response = connection.getresponse()
+        raw = response.read(1024 * 1024).decode("utf-8", errors="replace")
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f"Postiz upload failed with HTTP {response.status}: {raw[:500]}")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise RuntimeError("Postiz returned an invalid upload response.")
+        return data
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"Could not upload the source video to Postiz: {exc}") from exc
+    finally:
+        connection.close()
+
+
 class ClipdeskHandler(BaseHTTPRequestHandler):
     server_version = "Clipdesk/1.0"
 
@@ -937,6 +745,18 @@ class ClipdeskHandler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.OK, public_config(load_config()))
             return
 
+        if path == "/api/postiz/integrations":
+            try:
+                integrations = postiz_api_request(load_config(), "GET", "/integrations")
+            except Exception as exc:
+                self.send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
+            if not isinstance(integrations, list):
+                integrations = []
+            available = [item for item in integrations if isinstance(item, dict) and not item.get("disabled")]
+            self.send_json(HTTPStatus.OK, {"integrations": available})
+            return
+
         if path == "/api/jobs":
             with STATE_LOCK:
                 items = sorted(JOBS.values(), key=lambda j: j.get("created_at", ""), reverse=True)
@@ -992,7 +812,7 @@ class ClipdeskHandler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             cfg = load_config()
-            for key in ("postiz_url", "postiz_frontend_url", "postiz_dir", "default_aspect"):
+            for key in ("postiz_url", "postiz_frontend_url", "postiz_dir"):
                 if key in body and isinstance(body[key], str):
                     cfg[key] = body[key].strip()
             if "postiz_api_key" in body and isinstance(body["postiz_api_key"], str):
@@ -1002,8 +822,6 @@ class ClipdeskHandler(BaseHTTPRequestHandler):
                     cfg["postiz_api_key"] = body["postiz_api_key"].strip()
             if "default_max_clips" in body:
                 cfg["default_max_clips"] = max(1, min(10, int(body["default_max_clips"])))
-            if "default_clip_seconds" in body:
-                cfg["default_clip_seconds"] = max(10, min(180, int(body["default_clip_seconds"])))
             if "default_platforms" in body and isinstance(body["default_platforms"], list):
                 cfg["default_platforms"] = [str(p) for p in body["default_platforms"][:8]]
             safe_write_json(CONFIG_PATH, cfg, private=True)
@@ -1018,14 +836,18 @@ class ClipdeskHandler(BaseHTTPRequestHandler):
                 return
 
             cfg = load_config()
-            aspect = str(body.get("aspect") or cfg["default_aspect"])
-            if aspect not in {"9:16", "16:9"}:
-                aspect = "9:16"
             try:
                 max_clips = max(1, min(10, int(body.get("max_clips") or cfg["default_max_clips"])))
-                clip_seconds = max(10, min(180, int(body.get("clip_seconds") or cfg["default_clip_seconds"])))
             except (TypeError, ValueError):
-                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Clip count and length must be numbers."})
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Clip count must be a number."})
+                return
+            fit = str(body.get("fit") or "crop")
+            if fit not in {"crop", "blur"}:
+                fit = "crop"
+            integrations_raw = body.get("integrations")
+            integrations = list(dict.fromkeys(str(value) for value in integrations_raw if str(value))) if isinstance(integrations_raw, list) else []
+            if not integrations:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"error": "Select at least one Postiz channel so Postiz can create draft posts for the clips."})
                 return
 
             job_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6]
@@ -1036,11 +858,10 @@ class ClipdeskHandler(BaseHTTPRequestHandler):
                 "uploader": "",
                 "status": "queued",
                 "progress": 4,
-                "aspect": aspect,
                 "max_clips": max_clips,
-                "clip_seconds": clip_seconds,
-                "use_clipsai": bool(body.get("use_clipsai", False)),
-                "clip_method": "",
+                "fit": fit,
+                "integrations": integrations,
+                "clip_method": "postiz",
                 "duration": 0,
                 "thumbnail_url": "",
                 "source_url": "",

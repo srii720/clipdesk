@@ -1,40 +1,37 @@
 # Clipdesk
 
-A native localhost workbench (no Docker) that connects `yt-dlp`, `ClipsAI` (with `ffmpeg` fallback), and `Postiz` in one browser tab. Paste a video link, generate previewable clips, edit captions, and stage or send drafts to your local Postiz backend.
+A small localhost app that accepts a video link, downloads the source on your Mac, and hands it to Postiz for AI clip selection, captions, vertical rendering, and draft creation.
 
-## Quick start (native, no Docker)
+## Quick start
 
-1. Install `yt-dlp` into a local `.venv` using `uv`:
+1. Install `ffmpeg` and `uv` with Homebrew; the setup script installs `yt-dlp` into a local Python environment.
+2. Set up Clipdesk:
    ```bash
    ./setup.sh
    ```
-   The default FFmpeg workflow is the fast, low-memory choice for an 8 GB M1 Mac. To also install ClipsAI's topic-based clipper (downloads PyTorch and WhisperX and uses more memory):
-   ```bash
-   ./setup.sh --with-clipsai
-   ```
-2. Start the localhost server and open your browser:
+3. Start the localhost app:
    ```bash
    ./start.sh --open
    ```
-   It runs on `127.0.0.1` port `8787`.
+   Clipdesk runs at `http://127.0.0.1:8787`.
 
-Clipdesk uses FFmpeg segmentation by default. In the job form, enable **Use ClipsAI topic analysis** when you want topic-based clip selection and can wait longer for local transcription. Jobs are processed one at a time to keep memory use predictable. On macOS, FFmpeg uses Apple's VideoToolbox H.264 encoder when the installed build supports it, with a software fallback.
+## Connect Postiz
 
-## Connecting Postiz (no Docker)
+1. Start Postiz and connect the social channels you want to use.
+2. Create a Postiz API key.
+3. In Clipdesk, open **Settings & Setup**, enter the Postiz backend URL and API key, then save. The app loads your connected channels.
+4. Paste a video link, choose the Postiz channels, the number of clips, and the vertical framing, then click **Process link**.
+5. Clipdesk downloads the source and uploads it to Postiz. Postiz analyzes and clips it, adds captions, and creates a draft for each clip in every selected channel. Review and schedule or publish those drafts in Postiz.
 
-Your cloned repo is at `~/tools/postiz-app`. Once you run its backend and frontend natively (default backend `localhost:3000`, frontend `localhost:4200`) with local Postgres and Redis:
+Postiz's clipping API creates drafts; it does not schedule or publish them. The Postiz clipping service must be enabled for your instance. A self-hosted instance needs Cloudflare storage, RunPod ingest and clipper endpoints, Deepgram and OpenAI keys, and a running Temporal worker. See [Postiz clipping documentation](https://docs.postiz.com/cli/clipping) and [Postiz self-hosting documentation](https://docs.postiz.com/self-host/installation/development).
 
-1. Generate an API key inside Postiz.
-2. Open the **Settings & Setup** tab in Clipdesk.
-3. Paste your Postiz backend URL and API key, then save.
-4. From any clip in **Jobs & Clips**, click **Add to Postiz Queue**, adjust the caption, schedule, and integration ID, and click **Send to Postiz**.
+## Local data
 
-Even when Postiz is offline, every queued clip and caption draft is saved locally in `workspace/queue.json`.
+The API key is stored in `workspace/config.json`, which Git ignores. Downloaded source videos and job details stay in `workspace/jobs/`, also Git-ignored. The source is uploaded to Postiz when you start clipping; Postiz stores the generated clips in its media library.
 
 ## Files
 
-- `server.py`: Zero-dependency Python 3 HTTP server with Range streaming for local MP4 previews.
-- `static/index.html`, `static/styles.css`, `static/app.js`: Frontend interface with light and dark themes.
-- `setup.sh`: Creates `.venv` with `uv` and installs `yt-dlp` (and optionally `ClipsAI`).
+- `server.py`: Local API, source download, Postiz upload, clipping status, and job history.
+- `static/`: Browser interface.
+- `setup.sh`: Creates a Python 3.11 environment and installs `yt-dlp`.
 - `start.sh`: Starts the server on `127.0.0.1:8787`.
-- `workspace/`: Created automatically for downloaded videos, rendered clips, `config.json`, and `queue.json`.

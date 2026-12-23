@@ -13,7 +13,7 @@
         <span class="brand-mark" aria-hidden="true">CD</span>
         <div>
           <h1 class="brand-title">Clipdesk</h1>
-          <p class="brand-sub">Localhost pipeline for yt-dlp, ClipsAI, and Postiz</p>
+          <p class="brand-sub">Local video intake with Postiz AI clipping and drafts</p>
         </div>
       </div>
 
@@ -22,10 +22,6 @@
           <button type="button" class="status-chip" data-tool="yt_dlp" id="chip-ytdlp" aria-label="Check yt-dlp status">
             <span class="status-dot" aria-hidden="true"></span>
             <span>yt-dlp</span>
-          </button>
-          <button type="button" class="status-chip" data-tool="clipsai" id="chip-clipsai" aria-label="Check ClipsAI status">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span>ClipsAI</span>
           </button>
           <button type="button" class="status-chip" data-tool="ffmpeg" id="chip-ffmpeg" aria-label="Check ffmpeg status">
             <span class="status-dot" aria-hidden="true"></span>
@@ -48,7 +44,7 @@
     <section class="composer" aria-labelledby="composer-heading">
       <div class="composer-head">
         <h2 id="composer-heading">Paste a video link</h2>
-        <span class="composer-note">Runs natively on this Mac, no Docker required.</span>
+        <span class="composer-note">Postiz handles clipping, captions, and drafts.</span>
       </div>
 
       <form id="job-form" novalidate>
@@ -68,26 +64,24 @@
 
         <div class="options-row">
           <div class="field">
-            <label for="aspect-select">Frame ratio</label>
-            <select id="aspect-select" name="aspect">
-              <option value="9:16">9:16 Vertical (720x1280)</option>
-              <option value="16:9">16:9 Original (max 1280w)</option>
+            <label for="postiz-fit">Vertical framing</label>
+            <select id="postiz-fit" name="fit">
+              <option value="crop">Crop center</option>
+              <option value="blur">Blurred background</option>
             </select>
           </div>
 
           <div class="field">
-            <label for="max-clips-input">Clip count</label>
+            <label for="max-clips-input">Number of clips</label>
             <input id="max-clips-input" name="max_clips" type="number" min="1" max="10" value="3" />
           </div>
 
-          <div class="field">
-            <label for="clip-seconds-input">Target seconds</label>
-            <input id="clip-seconds-input" name="clip_seconds" type="number" min="10" max="180" value="35" />
-          </div>
-
-          <div class="field field-toggle">
-            <input id="use-clipsai-input" name="use_clipsai" type="checkbox" />
-            <label for="use-clipsai-input">Use ClipsAI topic analysis (slower; higher memory use)</label>
+          <div class="field field-wide">
+            <label for="postiz-integrations">Postiz channels</label>
+            <select id="postiz-integrations" name="integrations" multiple size="4" aria-describedby="postiz-integrations-hint">
+              <option value="" disabled>Save your Postiz connection to load channels</option>
+            </select>
+            <span class="field-hint" id="postiz-integrations-hint">Choose one or more channels (Command-click to select multiple). Postiz creates a draft for every clip in each selected channel.</span>
           </div>
         </div>
 
@@ -100,7 +94,7 @@
         Jobs &amp; Clips <span class="tab-count" id="jobs-count">0</span>
       </button>
       <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-queue" id="tab-queue" data-tab="queue">
-        Postiz Queue <span class="tab-count" id="queue-count">0</span>
+        Older Local Drafts <span class="tab-count" id="queue-count">0</span>
       </button>
       <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-settings" id="tab-settings" data-tab="settings">
         Settings &amp; Setup
@@ -111,7 +105,7 @@
       <div id="jobs-list" class="jobs-list" aria-live="polite">
         <div class="empty-state">
           <h3>No links processed yet</h3>
-          <p>Paste a video URL above and click Process link. Clipdesk uses a fast FFmpeg workflow by default, then prepares drafts for Postiz. Enable ClipsAI topic analysis for a slower, more memory-intensive clip selection.</p>
+          <p>Paste a video URL, choose Postiz channels, and process it. Postiz analyzes the source, creates captioned vertical clips, and adds drafts to the selected channels.</p>
         </div>
       </div>
     </section>
@@ -119,8 +113,8 @@
     <section id="panel-queue" class="tab-panel" role="tabpanel" aria-labelledby="tab-queue" hidden>
       <div id="queue-list" class="queue-list" aria-live="polite">
         <div class="empty-state">
-          <h3>Your Postiz queue is empty</h3>
-          <p>Open any finished clip in Jobs &amp; Clips and click Add to Postiz Queue. Drafts save locally even when the Postiz backend is stopped.</p>
+          <h3>No older local drafts</h3>
+          <p>New clips and drafts are created directly in Postiz. This view only contains drafts saved by an earlier Clipdesk version.</p>
         </div>
       </div>
     </section>
@@ -139,17 +133,13 @@
               <button type="button" class="btn-secondary btn-sm copy-btn" data-copy="./setup.sh">Copy</button>
             </div>
             <p class="cmd-note">Creates a local .venv with Python 3.11 and installs yt-dlp using uv.</p>
-            <div class="cmd-row">
-              <code>./setup.sh --with-clipsai</code>
-              <button type="button" class="btn-secondary btn-sm copy-btn" data-copy="./setup.sh --with-clipsai">Copy</button>
-            </div>
-            <p class="cmd-note">Optional: adds ClipsAI topic-based clipping (downloads PyTorch and WhisperX).</p>
+            <p class="cmd-note">Clipdesk downloads the source, then sends it to Postiz. Postiz does the AI analysis, clipping, captions, and draft creation.</p>
           </div>
         </div>
 
         <div class="card">
           <h3>Postiz connection</h3>
-          <p class="card-desc">Connect a natively running Postiz instance from your local repo (no Docker needed). Credentials stay in workspace/config.json on this machine.</p>
+          <p class="card-desc">Connect your Postiz backend. The API key stays in the local, Git-ignored workspace config. Source videos are uploaded to Postiz for clipping. Self-hosted Postiz needs Cloudflare storage, RunPod endpoints, Deepgram, OpenAI, and Temporal configured for clipping.</p>
           <form id="config-form" class="config-form">
             <div class="field">
               <label for="cfg-postiz-url">Postiz backend URL</label>
