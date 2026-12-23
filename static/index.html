@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Clipdesk | Local Link-to-Clip Workbench</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">CD</span>
+        <div>
+          <h1 class="brand-title">Clipdesk</h1>
+          <p class="brand-sub">Localhost pipeline for yt-dlp, ClipsAI, and Postiz</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-strip" id="status-strip" aria-label="Tool readiness">
+          <button type="button" class="status-chip" data-tool="yt_dlp" id="chip-ytdlp" aria-label="Check yt-dlp status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>yt-dlp</span>
+          </button>
+          <button type="button" class="status-chip" data-tool="clipsai" id="chip-clipsai" aria-label="Check ClipsAI status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>ClipsAI</span>
+          </button>
+          <button type="button" class="status-chip" data-tool="ffmpeg" id="chip-ffmpeg" aria-label="Check ffmpeg status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>ffmpeg</span>
+          </button>
+          <button type="button" class="status-chip" data-tool="postiz" id="chip-postiz" aria-label="Check Postiz status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Postiz</span>
+          </button>
+        </div>
+
+        <button type="button" class="btn-icon" id="theme-toggle" aria-label="Switch color theme" title="Switch color theme">
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="composer" aria-labelledby="composer-heading">
+      <div class="composer-head">
+        <h2 id="composer-heading">Paste a video link</h2>
+        <span class="composer-note">Runs natively on this Mac, no Docker required.</span>
+      </div>
+
+      <form id="job-form" novalidate>
+        <div class="url-row">
+          <label class="sr-only" for="url-input">Video URL</label>
+          <input
+            id="url-input"
+            name="url"
+            type="url"
+            inputmode="url"
+            autocomplete="off"
+            placeholder="https://www.youtube.com/watch?v=..."
+            required
+          />
+          <button type="submit" class="btn-primary" id="submit-job-btn">Process link</button>
+        </div>
+
+        <div class="options-row">
+          <div class="field">
+            <label for="aspect-select">Frame ratio</label>
+            <select id="aspect-select" name="aspect">
+              <option value="9:16">9:16 Vertical (720x1280)</option>
+              <option value="16:9">16:9 Original (max 1280w)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="max-clips-input">Clip count</label>
+            <input id="max-clips-input" name="max_clips" type="number" min="1" max="10" value="3" />
+          </div>
+
+          <div class="field">
+            <label for="clip-seconds-input">Target seconds</label>
+            <input id="clip-seconds-input" name="clip_seconds" type="number" min="10" max="180" value="35" />
+          </div>
+
+          <div class="field field-toggle">
+            <input id="use-clipsai-input" name="use_clipsai" type="checkbox" />
+            <label for="use-clipsai-input">Use ClipsAI topic analysis (slower; higher memory use)</label>
+          </div>
+        </div>
+
+        <p class="form-error" id="form-error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <nav class="tabs" aria-label="Workspace views" role="tablist">
+      <button type="button" class="tab is-active" role="tab" aria-selected="true" aria-controls="panel-jobs" id="tab-jobs" data-tab="jobs">
+        Jobs &amp; Clips <span class="tab-count" id="jobs-count">0</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-queue" id="tab-queue" data-tab="queue">
+        Postiz Queue <span class="tab-count" id="queue-count">0</span>
+      </button>
+      <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-settings" id="tab-settings" data-tab="settings">
+        Settings &amp; Setup
+      </button>
+    </nav>
+
+    <section id="panel-jobs" class="tab-panel" role="tabpanel" aria-labelledby="tab-jobs">
+      <div id="jobs-list" class="jobs-list" aria-live="polite">
+        <div class="empty-state">
+          <h3>No links processed yet</h3>
+          <p>Paste a video URL above and click Process link. Clipdesk uses a fast FFmpeg workflow by default, then prepares drafts for Postiz. Enable ClipsAI topic analysis for a slower, more memory-intensive clip selection.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-queue" class="tab-panel" role="tabpanel" aria-labelledby="tab-queue" hidden>
+      <div id="queue-list" class="queue-list" aria-live="polite">
+        <div class="empty-state">
+          <h3>Your Postiz queue is empty</h3>
+          <p>Open any finished clip in Jobs &amp; Clips and click Add to Postiz Queue. Drafts save locally even when the Postiz backend is stopped.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div class="settings-grid">
+        <div class="card">
+          <h3>Tool diagnostics</h3>
+          <p class="card-desc">Live checks from this localhost server. Run the native setup script in Terminal if anything shows missing.</p>
+          <div id="diagnostics-list" class="diagnostics-list">
+            <p class="muted">Checking local tools...</p>
+          </div>
+          <div class="setup-commands">
+            <div class="cmd-row">
+              <code>./setup.sh</code>
+              <button type="button" class="btn-secondary btn-sm copy-btn" data-copy="./setup.sh">Copy</button>
+            </div>
+            <p class="cmd-note">Creates a local .venv with Python 3.11 and installs yt-dlp using uv.</p>
+            <div class="cmd-row">
+              <code>./setup.sh --with-clipsai</code>
+              <button type="button" class="btn-secondary btn-sm copy-btn" data-copy="./setup.sh --with-clipsai">Copy</button>
+            </div>
+            <p class="cmd-note">Optional: adds ClipsAI topic-based clipping (downloads PyTorch and WhisperX).</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Postiz connection</h3>
+          <p class="card-desc">Connect a natively running Postiz instance from your local repo (no Docker needed). Credentials stay in workspace/config.json on this machine.</p>
+          <form id="config-form" class="config-form">
+            <div class="field">
+              <label for="cfg-postiz-url">Postiz backend URL</label>
+              <input id="cfg-postiz-url" name="postiz_url" type="url" placeholder="http://localhost:3000" />
+            </div>
+            <div class="field">
+              <label for="cfg-postiz-front">Postiz frontend URL</label>
+              <input id="cfg-postiz-front" name="postiz_frontend_url" type="url" placeholder="http://localhost:4200" />
+            </div>
+            <div class="field">
+              <label for="cfg-postiz-key">Postiz API key</label>
+              <input id="cfg-postiz-key" name="postiz_api_key" type="password" autocomplete="off" placeholder="Leave blank to keep saved key" />
+              <span class="field-hint" id="cfg-key-hint">No key saved yet.</span>
+            </div>
+            <div class="field">
+              <label for="cfg-postiz-dir">Local Postiz folder</label>
+              <input id="cfg-postiz-dir" name="postiz_dir" type="text" placeholder="/Users/you/tools/postiz-app" />
+            </div>
+            <div class="config-actions">
+              <button type="submit" class="btn-primary">Save settings</button>
+              <button type="button" class="btn-secondary" id="recheck-status-btn">Recheck tools</button>
+            </div>
+            <p class="form-feedback" id="config-feedback" role="status" hidden></p>
+          </form>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="queue-modal" class="modal" aria-labelledby="modal-title">
+    <form id="queue-modal-form" method="dialog" class="modal-inner">
+      <div class="modal-head">
+        <h3 id="modal-title">Add clip to Postiz Queue</h3>
+        <button type="button" class="btn-icon" id="modal-close-btn" aria-label="Close dialog">Close</button>
+      </div>
+      <input type="hidden" id="mq-job-id" />
+      <input type="hidden" id="mq-clip-id" />
+      <div class="field">
+        <label for="mq-caption">Caption</label>
+        <textarea id="mq-caption" rows="4" required></textarea>
+      </div>
+      <div class="field">
+        <label for="mq-hashtags">Hashtags</label>
+        <input id="mq-hashtags" type="text" value="#shorts #clips" />
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="mq-schedule">Schedule (optional)</label>
+          <input id="mq-schedule" type="datetime-local" />
+        </div>
+        <div class="field">
+          <label for="mq-integration">Postiz integration ID (optional)</label>
+          <input id="mq-integration" type="text" placeholder="Required only when publishing" />
+        </div>
+      </div>
+      <fieldset class="platform-checks">
+        <legend>Target platforms</legend>
+        <label><input type="checkbox" name="platform" value="youtube" checked /> YouTube Shorts</label>
+        <label><input type="checkbox" name="platform" value="instagram" checked /> Instagram Reels</label>
+        <label><input type="checkbox" name="platform" value="x" /> X</label>
+        <label><input type="checkbox" name="platform" value="linkedin" /> LinkedIn</label>
+      </fieldset>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="modal-cancel-btn">Cancel</button>
+        <button type="submit" class="btn-primary">Save to queue</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

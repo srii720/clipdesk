@@ -1,0 +1,10 @@
+# Local Python environment and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local runtime configuration and generated job media
+workspace/config.json
+workspace/queue.json
+workspace/jobs/
