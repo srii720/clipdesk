@@ -312,8 +312,24 @@ def run_job_pipeline(job_id: str) -> None:
     try:
         append_log(job_id, "Downloading the source video for Postiz", status="downloading", progress=10)
         output_tpl = str(job_dir / "source.%(ext)s")
+        # yt-dlp's YouTube challenge solver needs an explicitly enabled JS
+        # runtime. Prefer Deno, then Node.js.
+        js_runtime = None
+        for runtime_name in ("deno", "node"):
+            runtime_path = find_binary(runtime_name)
+            if runtime_path:
+                js_runtime = (runtime_name, runtime_path)
+                break
+        if not js_runtime:
+            raise RuntimeError(
+                "YouTube downloads need Deno or Node.js. Install Deno with `brew install deno`, "
+                "then run `./setup.sh` again."
+            )
         cmd = [
             ytdlp_bin,
+            "--no-js-runtimes",
+            "--js-runtimes",
+            f"{js_runtime[0]}:{js_runtime[1]}",
             "--no-playlist",
             "--write-info-json",
             "-f",

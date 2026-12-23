@@ -4,7 +4,7 @@ A small localhost app that accepts a video link, downloads the source on your Ma
 
 ## Quick start
 
-1. Install `ffmpeg` and `uv` with Homebrew; the setup script installs `yt-dlp` into a local Python environment.
+1. Install `ffmpeg`, `uv`, and either Deno or Node.js 22+ with Homebrew; the setup script installs `yt-dlp` with YouTube challenge solving and browser compatibility support into a local Python environment.
 2. Set up Clipdesk:
    ```bash
    ./setup.sh
@@ -33,5 +33,5 @@ The API key is stored in `workspace/config.json`, which Git ignores. Downloaded 
 
 - `server.py`: Local API, source download, Postiz upload, clipping status, and job history.
 - `static/`: Browser interface.
-- `setup.sh`: Creates a Python 3.11 environment and installs `yt-dlp`.
+- `setup.sh`: Creates a Python 3.11 environment and installs `yt-dlp` with YouTube challenge solving and browser compatibility support.
 - `start.sh`: Starts the server on `127.0.0.1:8787`.
